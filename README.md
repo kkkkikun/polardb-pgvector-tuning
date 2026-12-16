@@ -97,7 +97,7 @@ done
 
 ## 项目信息
 
-- **队伍**　静以修身（1321481）· 鄂尔多斯应用技术学院 · kikun、陈静茹
+- **队伍**　静以修身（1321481）· 鄂尔多斯应用技术学院 · 魏永峰、陈静茹
 - **最佳提交**　[原始 Gitee 仓库](https://gitee.com/mikupromax/polardb_competition_2025) · `17c0ee0c718aa88d767bb148294863b1b087e64e`
 - **开发过程**　团队使用 `perf` 分析热点，借助 Claude Code CLI 辅助解读采样结果、编写原型和迭代实现。
 - **联系**　[博客](https://blog.kkkkikun.dpdns.org) · [邮箱](mailto:3581957503@qq.com)

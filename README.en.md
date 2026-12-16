@@ -97,7 +97,7 @@ For a fair comparison, keep the data, hardware, concurrency and warm-up procedur
 
 ## Project details
 
-- **Team** — 静以修身 (1321481) · Ordos Institute of Technology · kikun and Chen Jingru (陈静茹)
+- **Team** — 静以修身 (1321481) · Ordos Institute of Technology · Yongfeng Wei (魏永峰) and Chen Jingru (陈静茹)
 - **Best submission** — [Original Gitee repository](https://gitee.com/mikupromax/polardb_competition_2025) · `17c0ee0c718aa88d767bb148294863b1b087e64e`
 - **Development** — The team profiled hot paths with `perf` and used Claude Code CLI to help interpret samples, prototype changes and refine the implementation.
 - **Contact** — [Blog](https://blog.kkkkikun.dpdns.org) · [Email](mailto:3581957503@qq.com)
