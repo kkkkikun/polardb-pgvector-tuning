@@ -293,8 +293,6 @@ HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel,
 	element->deleted = 0;
 	/* Start at one to make it easier to find issues */
 	element->version = 1;
-	/* 初始化邻居版本号用于无锁读取 */
-	pg_atomic_init_u32(&element->neighborVersion, 0);
 
 	HnswInitNeighbors(base, element, m, allocator);
 
@@ -343,7 +341,12 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 	page = BufferGetPage(buf);
 	metap = HnswPageGetMeta(page);
 
-	if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER))
+	if (unlikely(metap->magicNumber == HNSW_V1_MAGIC_NUMBER))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("incompatible HNSW index format for \"%s\"", RelationGetRelationName(index)),
+				 errhint("Rebuild the index with REINDEX before using this version.")));
+	if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER || metap->version != HNSW_VERSION))
 		elog(ERROR, "hnsw index is not valid");
 
 	if (m != NULL)
@@ -875,49 +878,22 @@ CountElement(HnswElement skipElement, HnswElement e)
 }
 
 /*
- * Load unvisited neighbors from memory
- *
- * 【优化】使用无锁读取 + 版本号验证（乐观锁）
- * 参考 VectorChord 的减少锁争用策略
+ * A single version increment after a write cannot detect a copy made
+ * entirely during that write. Only shared graphs need a locked snapshot.
  */
 static void
-HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, visited_hash * v, int lc, HnswNeighborArray * localNeighborhood, Size neighborhoodSize)
+HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, visited_hash * v, int lc, HnswNeighborArray * localNeighborhood)
 {
-	/* Get the neighborhood at layer lc */
 	HnswNeighborArray *neighborhood = HnswGetNeighbors(base, element, lc);
-	uint32		version_before;
-	uint32		version_after;
-	int			retry_count = 0;
-	const int	max_retries = 3;
 
-retry:
-	/* 读取版本号（读前） */
-	version_before = pg_atomic_read_u32(&element->neighborVersion);
-
-	/* 内存屏障：确保版本号读取在数据读取之前完成 */
-	pg_memory_barrier();
-
-	/* 无锁复制邻居数据 */
-	memcpy(localNeighborhood, neighborhood, neighborhoodSize);
-
-	/* 内存屏障：确保数据读取在版本号读取之前完成 */
-	pg_memory_barrier();
-
-	/* 读取版本号（读后） */
-	version_after = pg_atomic_read_u32(&element->neighborVersion);
-
-	/* 版本号不匹配说明有并发修改，需要重试或降级到加锁 */
-	if (version_before != version_after)
+	if (base != NULL)
 	{
-		retry_count++;
-		if (retry_count < max_retries)
-			goto retry;
-
-		/* 超过重试次数，降级到传统加锁方式 */
 		LWLockAcquire(&element->lock, LW_SHARED);
-		memcpy(localNeighborhood, neighborhood, neighborhoodSize);
+		memcpy(localNeighborhood, neighborhood, HNSW_NEIGHBOR_ARRAY_SIZE(neighborhood->length));
 		LWLockRelease(&element->lock);
 	}
+	else
+		localNeighborhood = neighborhood;
 
 	*unvisitedLength = 0;
 
@@ -1009,7 +985,6 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	visited_hash vh;
 	ListCell   *lc2;
 	HnswNeighborArray *localNeighborhood = NULL;
-	Size		neighborhoodSize = 0;
 	int			lm = HnswGetLayerM(m, lc);
 	HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
 	int			unvisitedLength;
@@ -1029,12 +1004,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			*discarded = pairingheap_allocate(CompareNearestDiscardedCandidates, NULL);
 	}
 
-	/* Create local memory for neighborhood if needed */
-	if (inMemory)
-	{
-		neighborhoodSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
-		localNeighborhood = palloc(neighborhoodSize);
-	}
+	if (inMemory && base != NULL)
+		localNeighborhood = palloc(HNSW_NEIGHBOR_ARRAY_SIZE(lm));
 
 	/* Add entry points to v, C, and W */
 	foreach(lc2, ep)
@@ -1046,7 +1017,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		{
 			AddToVisited(base, v, sc->element, inMemory, &found);
 
-			/* 【比赛优化】移除 tuples 统计，减少热路径开销 */
+			if (tuples != NULL)
+				(*tuples)++;
 		}
 
 		pairingheap_add(C, &sc->c_node);
@@ -1066,6 +1038,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		HnswSearchCandidate *c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
 		HnswSearchCandidate *f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 		HnswElement cElement;
+		int			consecutiveRejections = 0;
 
 		if (c->distance > f->distance)
 			break;
@@ -1073,27 +1046,12 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		cElement = HnswPtrAccess(base, c->element);
 
 		if (inMemory)
-			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
+			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood);
 		else
 			HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
 
-		/* 【比赛优化】移除 tuples 统计 */
-
-		/* ==========================================================
-		 * 【Early Termination 优化 - 动态阈值】
-		 * 根据 ef 值动态调整阈值，针对 ef=80~100 场景优化
-		 * - ef <= 50:   阈值=3（小ef可以激进）
-		 * - 50 < ef <= 120: 阈值=5（中等ef需保守）
-		 * - ef > 120:   阈值=4（大ef适度激进）
-		 * ========================================================== */
-		int consecutiveRejections = 0;
-		// int maxConsecutiveRejections;
-		// if (ef <= 50)
-		// 	maxConsecutiveRejections = 3;
-		// else if (ef <= 120)
-		// 	maxConsecutiveRejections = 5;  /* 针对 ef=80~100 更保守 */
-		// else
-		// 	maxConsecutiveRejections = 4;
+		if (tuples != NULL)
+			*tuples += unvisitedLength;
 
 		for (int i = 0; i < unvisitedLength; i++)
 		{
@@ -1101,39 +1059,16 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			HnswSearchCandidate *e;
 			double		eDistance;
 			bool		alwaysAdd = wlen < ef;
-			
-			/* ==========================================================
-             * 【针对 200维 & M=10 优化的深度预取】
-             * ========================================================== */
-            const int prefetch_step = 2; // M=10 时邻居少，步长不宜过大
 
-            if (i + prefetch_step < unvisitedLength)
-            {
-                if (inMemory)
-                {
-                    HnswElement next_el = unvisited[i + prefetch_step].element;
-                    if (next_el)
-                    {
-                        // 1. 预取节点元数据
-                        __builtin_prefetch(next_el, 0, 3);
+#if defined(__GNUC__)
+			/* Fetch the next header without walking past short datums. */
+			if (inMemory && i + 2 < unvisitedLength)
+			{
+				HnswElement next = unvisited[i + 2].element;
 
-                        void *next_vec = HnswPtrAccess(base, next_el->value);
-                        if (next_vec)
-                        {
-                            /* * 2. 深度预取向量数据：
-                             * 200维占 800字节，即 12.5 个 Cache Line。
-                             * 我们不需要全部预取（以免浪费带宽），预取前 3-4 个 Line 通常收益最高。
-                             */
-                            char *ptr = (char *)next_vec;
-                            __builtin_prefetch(ptr, 0, 3);       // 第 1-16 维
-                            __builtin_prefetch(ptr + 64, 0, 3);  // 第 17-32 维
-                            __builtin_prefetch(ptr + 128, 0, 3); // 第 33-48 维
-                            __builtin_prefetch(ptr + 192, 0, 3); // 第 49-64 维
-                        }
-                    }
-                }
-            }
-            /* ========================================================== */
+				__builtin_prefetch(HnswPtrAccess(base, next->value), 0, 3);
+			}
+#endif
 
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
@@ -1165,17 +1100,13 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 					pairingheap_add(*discarded, &e->w_node);
 				}
 
-				/* 【Early Termination】候选被拒绝，增加计数 */
-				consecutiveRejections++;
-
-				/* 当已找到足够候选且连续被拒绝时，提前终止内循环 */
-				if (!alwaysAdd && consecutiveRejections >= 32)
+				/* Never drop candidates from resumable scans or vacuum. */
+				if (inMemory && !alwaysAdd && ++consecutiveRejections >= 32)
 					break;
 
 				continue;
 			}
 
-			/* 【Early Termination】候选被接受，重置计数 */
 			consecutiveRejections = 0;
 
 			/* Make robust to issues */

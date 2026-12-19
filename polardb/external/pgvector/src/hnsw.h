@@ -21,8 +21,11 @@
 #define HNSW_NORM_PROC 2
 #define HNSW_TYPE_INFO_PROC 3
 
-#define HNSW_VERSION	1
-#define HNSW_MAGIC_NUMBER 0xA953A953
+/* v1 of the competition fork used a single heap TID per element.
+ * Use a distinct magic too: its reader never checked the version. */
+#define HNSW_VERSION	2
+#define HNSW_MAGIC_NUMBER 0xA953A954
+#define HNSW_V1_MAGIC_NUMBER 0xA953A953
 #define HNSW_PAGE_ID	0xFF90
 
 /* Preserved page numbers */
@@ -49,7 +52,7 @@
 #define HNSW_NEIGHBOR_TUPLE_TYPE 2
 
 /* Make graph robust against non-HOT updates */
-#define HNSW_HEAPTIDS 1
+#define HNSW_HEAPTIDS 10
 
 #define HNSW_UPDATE_ENTRY_GREATER 1
 #define HNSW_UPDATE_ENTRY_ALWAYS 2
@@ -151,9 +154,8 @@ struct HnswElementData
 	OffsetNumber neighborOffno;
 	BlockNumber neighborPage;
 	DatumPtr	value;
-	pg_atomic_uint32 neighborVersion;  /* 邻居版本号，用于无锁读取 */
 	LWLock		lock;
-} __attribute__((aligned(64))); //强制每个节点在内存中按照 64 字节（CPU Cache Line 大小）对齐。这样当 CPU 读取一个节点时，能一次性把该节点的关键信息（neighbors 指针、value 指针等）全部读入一级缓存，减少读取次数。
+};
 
 typedef HnswElementData * HnswElement;
 

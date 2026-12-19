@@ -267,8 +267,8 @@ WriteNeighborTuples(HnswBuildState * buildstate)
 		/* Zero memory for each element */
 		MemSet(ntup, 0, HNSW_TUPLE_ALLOC_SIZE);
 
-		/* 【比赛优化】删除 CHECK_FOR_INTERRUPTS */
-		/* CHECK_FOR_INTERRUPTS(); */
+		/* This loop can be long. Check before taking any buffer locks. */
+		CHECK_FOR_INTERRUPTS();
 
 		buf = ReadBufferExtended(index, forkNum, element->neighborPage, RBM_NORMAL, NULL);
 		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
@@ -392,8 +392,6 @@ UpdateNeighborsInMemory(char *base, HnswSupport * support, HnswElement e, int m)
 
 			LWLockAcquire(&neighborElement->lock, LW_EXCLUSIVE);
 			HnswUpdateConnection(base, HnswGetNeighbors(base, neighborElement, lc), e, hc->distance, lm, NULL, NULL, support);
-			/* 【优化】增加版本号，通知无锁读取者数据已更新 */
-			pg_atomic_fetch_add_u32(&neighborElement->neighborVersion, 1);
 			LWLockRelease(&neighborElement->lock);
 		}
 	}
@@ -1109,8 +1107,8 @@ BuildIndex(Relation heap, Relation index, IndexInfo *indexInfo,
 
 	BuildGraph(buildstate);
 
-	// if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)
-	// 	log_newpage_range(index, forkNum, 0, RelationGetNumberOfBlocksInFork(index, forkNum), true);
+	if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)
+		log_newpage_range(index, forkNum, 0, RelationGetNumberOfBlocksInFork(index, forkNum), true);
 
 	FreeBuildState(buildstate);
 }
