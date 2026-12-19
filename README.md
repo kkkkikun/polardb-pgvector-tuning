@@ -6,6 +6,14 @@
 
 全国大学生计算机系统能力大赛 · PolarDB 数据库创新设计赛 · **全国优胜奖，决赛第 19 名**（赛事共 3,534 支队伍）
 
+## 赛后版本与公开复测
+
+[复现实验与原始数据](test/SQ8.md) · [距离计算源码](polardb/external/pgvector/src/hnswsq8.c) · [专项回归](test/sq8_check.sql)
+
+在公开 SIFT 子集的 2 万条向量、1,000 条查询上，本版本开启 SQ8 后，索引从 **15.63 MiB 缩至 7.51 MiB**。在同一张压缩图上保留查询原精度，两次独立建图的 Recall@10 均比压缩查询提高 **0.14 个百分点**。下方决赛成绩来自历史参赛版本。
+
+> **升级提示**　新格式恢复每个节点最多 10 个堆元组指针。请在隔离测试环境停止旧会话，更换扩展后对每个已有 HNSW 索引执行 `REINDEX INDEX 索引名`，避免混用新旧二进制。无需修改原表数据。
+
 ## 决赛成绩
 
 | 指标 | 原始 pgvector | 优化版本 | 变化 |
@@ -41,15 +49,16 @@
 
 沿着一条向量从写入索引到参与搜索的路径阅读 [hnswutils.c](polardb/external/pgvector/src/hnswutils.c)。
 
-1. **写入**　`HnswFormIndexValue` 识别输入格式，将适用的 L2 向量编码为 SQ8。[hnsw.h](polardb/external/pgvector/src/hnsw.h) 定义了载荷布局和格式标记。
-2. **计算距离**　`HnswGetDistance` 根据两侧数据格式选择距离函数。构建时常见的是两个 SQ8 节点之间的比较，查询时还需处理混合格式。
-3. **遍历邻居**　`HnswLoadUnvisitedFromMemory` 通过版本号检查读到的邻接表。`HnswSearchLayer` 提前两步预取，并在满足条件且连续拒绝 32 个候选后结束当前邻居循环。
+1. **写入**　`sq8=auto` 仅在 L2 向量量化后能节省对齐后的元组空间时启用。元数据页记录实际格式，插入、查询和 VACUUM 都按该格式处理。
+2. **计算距离**　[hnswsq8.c](polardb/external/pgvector/src/hnswsq8.c) 在加载时选择标量、AVX2 或 AVX-512 实现。查询默认保留原精度，可执行 `SET hnsw.sq8_full_query = off` 切换到量化查询，不用重建索引。
+3. **遍历邻居**　串行构建直接读取私有邻接表，并行构建在共享锁内复制有效邻居。迭代扫描统计已访问候选数，以遵守扫描上限。
 
 ## 本地测试
 
 以下示例使用公开的 128 维 SIFT 数据集验证测试流程。决赛样本未公开，硬件、维度和数据分布都会影响结果。
 
-**环境要求**　建议使用 Linux 和 Docker。[pgvector Makefile](polardb/external/pgvector/Makefile) 显式启用 AVX-512 F、VL、BW、DQ 和 `-march=native`。请先确认运行环境支持这些指令，否则程序可能因非法指令退出。
+**环境要求**　扩展已移除全局 AVX-512 编译要求。建议先在独立的 PostgreSQL 或 PolarDB 实例上运行[小规模复测](test/SQ8.md)。以下保留赛事容器流程。
+
 
 ### 1. 准备开发环境
 

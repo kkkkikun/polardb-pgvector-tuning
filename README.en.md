@@ -6,6 +6,14 @@ How quickly can PolarDB for PostgreSQL build an HNSW index over 10 million vecto
 
 PolarDB Database Innovation Design Competition · **National Merit Award (全国优胜奖), 19th in the finals** · 3,534 teams entered the competition.
 
+## Post-competition build
+
+[Run the SQ8 comparison](test/SQ8.md) · [Distance kernels](polardb/external/pgvector/src/hnswsq8.c) · [Regression checks](test/sq8_check.sql)
+
+On a public SIFT subset (20,000 rows and 1,000 queries), SQ8 reduced index size from **15.63 to 7.51 MiB** against an uncompressed HNSW index in this build. Retaining the original query precision recovered **0.14 percentage points of Recall@10** on the same compressed graph in each of two builds. The competition figures below describe the historical submission.
+
+> **Upgrade** · The new disk layout restores ten heap TIDs per node. Stop old sessions and run `REINDEX INDEX index_name` for each existing HNSW index in an isolated test installation before using it. Do not mix binaries. The table data is unchanged.
+
 ## Finals results
 
 | Metric | Baseline pgvector | Tuned build | Change |
@@ -41,15 +49,16 @@ Each row compares one step with the preceding build. Prefetching illustrates why
 
 Follow a vector from insertion to search in [hnswutils.c](polardb/external/pgvector/src/hnswutils.c).
 
-1. **Encode** — `HnswFormIndexValue` detects the input format and encodes eligible L2 vectors as SQ8. [hnsw.h](polardb/external/pgvector/src/hnsw.h) defines the payload and format tag.
-2. **Compare** — `HnswGetDistance` selects a distance function based on both operands. Construction frequently compares two SQ8 nodes. Queries can also involve mixed formats.
-3. **Traverse** — `HnswLoadUnvisitedFromMemory` checks the adjacency list version to validate a read. `HnswSearchLayer` prefetches two neighbors ahead and can exit the current neighbor loop after 32 consecutive rejections when early termination is enabled.
+1. **Store** — `sq8=auto` compresses eligible L2 values only when it saves aligned tuple space. The metapage records the format for inserts, scans and vacuum.
+2. **Compare** — [hnswsq8.c](polardb/external/pgvector/src/hnswsq8.c) selects a scalar, AVX2 or AVX-512 kernel at load time. Full-precision queries are the default. `SET hnsw.sq8_full_query = off` switches to quantized queries without rebuilding.
+3. **Traverse** — Serial builds read private neighbor lists directly. Parallel builds copy live entries under a shared lock. Iterative scans count visited candidates to honor the scan budget.
 
 ## Local benchmark
 
 This example uses the public 128-dimensional SIFT dataset to exercise the benchmark. The finals sample is private. Hardware, dimensionality and data distribution all affect the results.
 
-**Prerequisites** — Linux and Docker are recommended. The [pgvector Makefile](polardb/external/pgvector/Makefile) explicitly enables AVX-512 F, VL, BW and DQ alongside `-march=native`. Check CPU support in the runtime environment first to avoid illegal instructions.
+**Prerequisites** — The extension no longer requires a globally enabled AVX-512 target. The [short benchmark](test/SQ8.md) uses a disposable PostgreSQL or PolarDB installation. The original competition container workflow follows.
+
 
 ### 1. Prepare the development environment
 

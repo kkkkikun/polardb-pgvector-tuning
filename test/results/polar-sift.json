@@ -1,0 +1,74 @@
+{
+  "rows": 20000,
+  "queries": 1000,
+  "dim": 128,
+  "m": 12,
+  "ef_construction": 60,
+  "ef_search": 80,
+  "k": 10,
+  "server": "PostgreSQL 15.14 (PolarDB 15.14.5.0 build unknown) on x86_64-linux-gnu",
+  "kernel": "avx512",
+  "off": {
+    "index_bytes": 16392192,
+    "build_seconds": 3.53,
+    "queries": {
+      "raw": {
+        "runs": [
+          {
+            "qps": 710.9,
+            "recall_at_10": 0.9956
+          },
+          {
+            "qps": 832.6,
+            "recall_at_10": 0.9956
+          },
+          {
+            "qps": 762.6,
+            "recall_at_10": 0.9956
+          }
+        ],
+        "median_qps": 762.6
+      }
+    }
+  },
+  "on": {
+    "index_bytes": 7872512,
+    "build_seconds": 3.198,
+    "queries": {
+      "full": {
+        "runs": [
+          {
+            "qps": 2141.1,
+            "recall_at_10": 0.9918
+          },
+          {
+            "qps": 1834.1,
+            "recall_at_10": 0.9918
+          },
+          {
+            "qps": 2214.5,
+            "recall_at_10": 0.9918
+          }
+        ],
+        "median_qps": 2141.1
+      },
+      "quantized": {
+        "runs": [
+          {
+            "qps": 2177.7,
+            "recall_at_10": 0.9904
+          },
+          {
+            "qps": 2119.4,
+            "recall_at_10": 0.9904
+          },
+          {
+            "qps": 2123.3,
+            "recall_at_10": 0.9904
+          }
+        ],
+        "median_qps": 2123.3
+      }
+    }
+  }
+}
