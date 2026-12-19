@@ -1,9 +1,3 @@
-#ifdef _MSC_VER
-#define TARGET_AVX512
-#else
-// 开启 AVX512 基础指令、位运算和字节/字扩展
-#define TARGET_AVX512 __attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,fma")))
-#endif
 #include "postgres.h"
 
 #include "halfutils.h"
@@ -45,118 +39,6 @@ HalfvecL2SquaredDistanceDefault(int dim, half * ax, half * bx)
 
 	return distance;
 }
-
-/* * 针对 200 维 halfvec 极致优化的 AVX-512 实现
- * 逻辑：200 维 = 32 * 6 + 8
- * 1000 万数据量下，手动展开能极大减少分支预测开销
- */
-__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
-float
-HalfvecL2SquaredDistance200_Avx512(int dim, half *ax, half *bx)
-{
-    const uint16_t *a = (const uint16_t *) ax;
-    const uint16_t *b = (const uint16_t *) bx;
-    
-    __m512 sum = _mm512_setzero_ps();
-
-    // 内部宏：处理 32 个元素 (64字节)
-    #define PROCESS_BLOCK_32(off) { \
-        __m512i ra = _mm512_loadu_si512((__m512i *)(a + (off))); \
-        __m512i rb = _mm512_loadu_si512((__m512i *)(b + (off))); \
-        /* 转换低 16 个 half */ \
-        __m512 fa1 = _mm512_cvtph_ps(_mm512_castsi512_si256(ra)); \
-        __m512 fb1 = _mm512_cvtph_ps(_mm512_castsi512_si256(rb)); \
-        __m512 d1 = _mm512_sub_ps(fa1, fb1); \
-        sum = _mm512_fmadd_ps(d1, d1, sum); \
-        /* 转换高 16 个 half */ \
-        __m512 fa2 = _mm512_cvtph_ps(_mm512_extracti64x4_epi64(ra, 1)); \
-        __m512 fb2 = _mm512_cvtph_ps(_mm512_extracti64x4_epi64(rb, 1)); \
-        __m512 d2 = _mm512_sub_ps(fa2, fb2); \
-        sum = _mm512_fmadd_ps(d2, d2, sum); \
-    }
-
-    // 1. 处理前 192 维
-    PROCESS_BLOCK_32(0);   PROCESS_BLOCK_32(32);
-    PROCESS_BLOCK_32(64);  PROCESS_BLOCK_32(96);
-    PROCESS_BLOCK_32(128); PROCESS_BLOCK_32(160);
-
-    // 2. 处理尾部 8 维 (使用纯 AVX-512 技巧)
-    // 加载 128 位 (8个half)
-    __m128i ra_tail_128 = _mm_loadu_si128((__m128i *)(a + 192));
-    __m128i rb_tail_128 = _mm_loadu_si128((__m128i *)(b + 192));
-    
-    // 显式构建 256 位寄存器：低128位是数据，高128位是0
-    // 这样就无需担心高位 Garbage 产生 NaN
-    __m256i ra_tail_256 = _mm256_set_m128i(_mm_setzero_si128(), ra_tail_128);
-    __m256i rb_tail_256 = _mm256_set_m128i(_mm_setzero_si128(), rb_tail_128);
-
-    // 使用 avx512f 的转换指令
-    // 结果：低8个float是有效差值，高8个float是 0.0
-    __m512 fa_tail = _mm512_cvtph_ps(ra_tail_256);
-    __m512 fb_tail = _mm512_cvtph_ps(rb_tail_256);
-    
-    __m512 d_tail = _mm512_sub_ps(fa_tail, fb_tail);
-    
-    // 累加。因为高位是 0.0*0.0=0.0，所以可以直接加到 sum 里，不影响结果
-    sum = _mm512_fmadd_ps(d_tail, d_tail, sum);
-
-    // 3. 稳健的水平归约 (Manual Reduction)
-    __m256 ymm_sum = _mm256_add_ps(_mm512_castps512_ps256(sum), _mm512_extractf32x8_ps(sum, 1));
-    __m128 xmm_sum = _mm_add_ps(_mm256_castps256_ps128(ymm_sum), _mm256_extractf128_ps(ymm_sum, 1));
-    __m128 xmm_shuf = _mm_movehdup_ps(xmm_sum);
-    xmm_sum = _mm_add_ps(xmm_sum, xmm_shuf);
-    xmm_shuf = _mm_movehl_ps(xmm_shuf, xmm_sum);
-    xmm_sum = _mm_add_ss(xmm_sum, xmm_shuf);
-    
-    return _mm_cvtss_f32(xmm_sum);
-}
-
-// #ifdef HALFVEC_DISPATCH
-// TARGET_AVX512 static float
-// HalfvecL2SquaredDistanceAVX512(int dim, half * ax, half * bx)
-// {
-//     int         i = 0;
-//     // 使用双累加器，压榨 FMA 流水线
-//     __m512      sum1 = _mm512_setzero_ps();
-//     __m512      sum2 = _mm512_setzero_ps();
-
-//     // 每次处理 32 个元素 (16 * 2)
-//     for (; i <= dim - 32; i += 32)
-//     {
-//         // 加载 FP16 数据并转换为 FP32
-//         __m512  a1 = _mm512_cvtph_ps(_mm256_loadu_si256((__m256i *)(ax + i)));
-//         __m512  b1 = _mm512_cvtph_ps(_mm256_loadu_si256((__m256i *)(bx + i)));
-//         __m512  a2 = _mm512_cvtph_ps(_mm256_loadu_si256((__m256i *)(ax + i + 16)));
-//         __m512  b2 = _mm512_cvtph_ps(_mm256_loadu_si256((__m256i *)(bx + i + 16)));
-
-//         __m512  diff1 = _mm512_sub_ps(a1, b1);
-//         __m512  diff2 = _mm512_sub_ps(a2, b2);
-
-//         sum1 = _mm512_fmadd_ps(diff1, diff1, sum1);
-//         sum2 = _mm512_fmadd_ps(diff2, diff2, sum2);
-//     }
-
-//     // 处理剩下的 16 个（如果 dim=200，192 之后剩 8 个，这里跳过）
-//     for (; i <= dim - 16; i += 16)
-//     {
-//         __m512  a = _mm512_cvtph_ps(_mm256_loadu_si256((__m256i *)(ax + i)));
-//         __m512  b = _mm512_cvtph_ps(_mm256_loadu_si256((__m256i *)(bx + i)));
-//         __m512  diff = _mm512_sub_ps(a, b);
-//         sum1 = _mm512_fmadd_ps(diff, diff, sum1);
-//     }
-
-//     // 汇总并处理最后的尾部 (针对 dim=200，此处处理最后的 8 个)
-//     float distance = _mm512_reduce_add_ps(_mm512_add_ps(sum1, sum2));
-
-//     for (; i < dim; i++)
-//     {
-//         float diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
-//         distance += diff * diff;
-//     }
-
-//     return distance;
-// }
-// #endif
 
 #ifdef HALFVEC_DISPATCH
 TARGET_F16C static float
@@ -390,10 +272,6 @@ SupportsCpuFeature(unsigned int feature)
 	return (exx[2] & feature) == feature;
 }
 #endif
-
-
-// 在文件头部添加 AVX512 特征位定义
-#define CPU_FEATURE_AVX512F (1 << 16) // 指向 EBX 的特征位
 
 void
 HalfvecInit(void)

@@ -751,6 +751,7 @@ HnswInsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid
 	HnswSupport support;
 
 	HnswInitSupport(&support, index);
+	support.sq8Type = HnswGetMetaPageInfo(index, NULL, NULL);
 
 	/* Form index value */
 	if (!HnswFormIndexValue(&value, values, isnull, typeInfo, &support))

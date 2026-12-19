@@ -4,68 +4,22 @@ EXTVERSION = 0.8.1
 MODULE_big = vector
 DATA = $(wildcard sql/*--*--*.sql)
 DATA_built = sql/$(EXTENSION)--$(EXTVERSION).sql
-OBJS = src/bitutils.o src/bitvec.o src/halfutils.o src/halfvec.o src/hnsw.o src/hnswbuild.o src/hnswinsert.o src/hnswscan.o src/hnswutils.o src/hnswvacuum.o src/ivfbuild.o src/ivfflat.o src/ivfinsert.o src/ivfkmeans.o src/ivfscan.o src/ivfutils.o src/ivfvacuum.o src/sparsevec.o src/vector.o
+OBJS = src/bitutils.o src/bitvec.o src/halfutils.o src/halfvec.o src/hnsw.o src/hnswbuild.o src/hnswinsert.o src/hnswscan.o src/hnswsq8.o src/hnswutils.o src/hnswvacuum.o src/ivfbuild.o src/ivfflat.o src/ivfinsert.o src/ivfkmeans.o src/ivfscan.o src/ivfutils.o src/ivfvacuum.o src/sparsevec.o src/vector.o
 HEADERS = src/halfvec.h src/sparsevec.h src/vector.h
 
 TESTS = $(wildcard test/sql/*.sql)
 REGRESS = $(patsubst test/sql/%.sql,%,$(TESTS))
 REGRESS_OPTS = --inputdir=test --load-extension=$(EXTENSION)
 
-# =========================================================
-# 🚀 比赛专用编译配置 (支持 PGO + AVX512 + LTO)
-# =========================================================
-
-# 1. 基础极速参数 (Base Flags)
-# -march=native: 针对评测机 CPU 架构优化
-# -flto: 开启链接时全局优化 (关键!)
-# -mavx512...: 强制开启向量指令集
-# -march=native -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math
-BASE_FLAGS = -march=native -O3 -flto -funroll-loops \
-             -mavx512f -mavx512vl -mavx512bw -mavx512dq \
-             -mfma -ftree-vectorize -fassociative-math \
-             -fno-signed-zeros -fno-trapping-math \
-			 -DUSE_ASSERT_CHECKING=0 -DNDEBUG  # ← 添加这行！
-
-# 2. PGO 模式控制 (由 build.sh 传入 PGO=xxx 参数控制)
+# Keep the module loadable on baseline CPUs. Only the selected distance
+# kernels may use an extended ISA. Opt in to host-specific tuning locally.
+PG_CFLAGS += $(OPTFLAGS) -O3 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math
 ifeq ($(PGO),generate)
-    # [阶段一] 插桩模式：生成执行统计信息
-    PGO_FLAGS = -fprofile-generate
+    PG_CFLAGS += -fprofile-generate
+    SHLIB_LINK += -fprofile-generate
 else ifeq ($(PGO),use)
-    # [阶段二] 应用模式：读取统计信息进行优化
-    # -Wno-missing-profile: 忽略部分未覆盖的代码警告
-    # -Wno-coverage-mismatch: 容忍微小的代码行号变化
-    PGO_FLAGS = -fprofile-use -Wno-missing-profile -Wno-coverage-mismatch
-else
-    # 默认模式 (普通编译)
-    PGO_FLAGS = 
+    PG_CFLAGS += -fprofile-use -Wno-missing-profile -Wno-coverage-mismatch
 endif
-
-# 3. 注入编译器参数
-# 同时修改 CFLAGS (编译) 和 PG_CFLAGS (扩展编译)
-override CFLAGS += $(BASE_FLAGS) $(PGO_FLAGS)
-override PG_CFLAGS += $(BASE_FLAGS) $(PGO_FLAGS)
-
-# =========================================================
-# override BITCODE_CFLAGS += $(MY_COMPETITION_FLAGS)
-# override CFLAGS += -march=native -O3 -funroll-loops -mavx512f -mavx512vl -mavx512bw -mavx512dq
-
-# Mac ARM doesn't always support -march=native
-ifeq ($(shell uname -s), Darwin)
-	ifeq ($(shell uname -p), arm)
-		# no difference with -march=armv8.5-a
-		OPTFLAGS =
-	endif
-endif
-
-# PowerPC doesn't support -march=native
-ifneq ($(filter ppc64%, $(shell uname -m)), )
-	OPTFLAGS =
-endif
-
-# For auto-vectorization:
-# - GCC (needs -ftree-vectorize OR -O3) - https://gcc.gnu.org/projects/tree-ssa/vectorization.html
-# - Clang (could use pragma instead) - https://llvm.org/docs/Vectorizers.html
-# override PG_CFLAGS += -O3 -mfma -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math
 
 all: sql/$(EXTENSION)--$(EXTVERSION).sql
 

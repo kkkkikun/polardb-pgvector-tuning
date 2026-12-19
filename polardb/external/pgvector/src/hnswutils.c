@@ -1,7 +1,6 @@
 #include "postgres.h"
 
 #include <math.h>
-#include <immintrin.h>		/* AVX-512 支持 */
 
 #include "access/generic_xlog.h"
 #include "catalog/pg_type.h"
@@ -9,7 +8,6 @@
 #include "common/hashfn.h"
 #include "fmgr.h"
 #include "hnsw.h"
-#include "halfutils.h"
 #include "lib/pairingheap.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
@@ -20,21 +18,6 @@
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
-
-extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
-extern Datum halfvec_l2_squared_distance(PG_FUNCTION_ARGS);
-
-/* ================== 比赛专用 Hack 结构 ================== */
-
-/* 计算存储所需大小的宏 - 用于检测量化格式 */
-#define HNSW_QV_SIZE(dim) (sizeof(float)*2 + (dim) * sizeof(uint8_t))
-
-/* ======================================================= */
-
-/* 函数声明 */
-static inline double HnswGetDistance(Datum a, Datum b, HnswSupport * support);
-
-/* ======================================================= */
 
 #if PG_VERSION_NUM < 170000
 static inline uint64
@@ -165,20 +148,6 @@ HnswOptionalProcInfo(Relation index, uint16 procnum)
 	return index_getprocinfo(index, 1, procnum);
 }
 
-static bool
-HnswSupportsQuantization(FmgrInfo *procinfo)
-{
-	PGFunction	fn;
-
-	if (procinfo == NULL)
-		return false;
-
-	fn = procinfo->fn_addr;
-
-	return fn == (PGFunction) vector_l2_squared_distance ||
-		fn == (PGFunction) halfvec_l2_squared_distance;
-}
-
 /*
  * Init support functions
  */
@@ -188,7 +157,7 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	support->procinfo = index_getprocinfo(index, 1, HNSW_DISTANCE_PROC);
 	support->collation = index->rd_indcollation[0];
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
-	support->allowQuantization = HnswSupportsQuantization(support->procinfo);
+	support->sq8Type = HNSW_SQ8_NONE;
 }
 
 /*
@@ -329,12 +298,13 @@ HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
 /*
  * Get the metapage info
  */
-void
+HnswSQ8Type
 HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 {
 	Buffer		buf;
 	Page		page;
 	HnswMetaPage metap;
+	HnswSQ8Type sq8Type;
 
 	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
 	LockBuffer(buf, BUFFER_LOCK_SHARE);
@@ -348,6 +318,10 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 				 errhint("Rebuild the index with REINDEX before using this version.")));
 	if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER || metap->version != HNSW_VERSION))
 		elog(ERROR, "hnsw index is not valid");
+
+	sq8Type = (HnswSQ8Type) metap->sq8Type;
+	if (unlikely(sq8Type > HNSW_SQ8_HALFVEC))
+		elog(ERROR, "invalid HNSW encoding");
 
 	if (m != NULL)
 		*m = metap->m;
@@ -364,6 +338,7 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 	}
 
 	UnlockReleaseBuffer(buf);
+	return sq8Type;
 }
 
 /*
@@ -461,55 +436,7 @@ HnswFormIndexValue(Datum *out, Datum *values, bool *isnull, const HnswTypeInfo *
 		value = HnswNormValue(typeInfo, support->collation, value);
 	}
 
-	/* 如果不支持量化（非L2距离），直接使用原值 */
-	if (!support->allowQuantization)
-	{
-		*out = value;
-		return true;
-	}
-
-	/* === 比赛专用 Hack：量化存储 === */
-	/* 只对L2距离的vector和halfvec类型进行量化 */
-
-	/* 【关键修复】先检测格式，再解包，避免halfvec误入vector分支 */
-	HnswValueFormat fmt = HnswDetectFormat(value);
-
-	if (fmt == HNSW_FMT_RAW_HALFVEC) {
-		/* 处理halfvec类型的量化 - 使用熔断优化 */
-		HalfVector *halfvec = DatumGetHalfVector(value);
-		int			dim = halfvec->dim;
-
-		/* 直接分配结果 Vector (SQ8 大小) */
-		Size payload_size = sizeof(float)*2 + dim;
-		Vector	   *quantized_vec = (Vector *) palloc0(offsetof(Vector, x) + payload_size);
-
-		/* 使用熔断优化函数：直接 Half -> SQ8 */
-		HnswQuantizeHalfVector(halfvec, quantized_vec);
-
-		*out = PointerGetDatum(quantized_vec);
-
-	} else if (fmt == HNSW_FMT_RAW_FLOAT_VEC) {
-		/* 处理vector类型的量化 */
-		Vector	   *vec = DatumGetVector(value);
-		int			dim = vec->dim;
-
-		Size		payload_size = sizeof(float)*2 + dim; /* scale + bias + data */
-		Vector	   *quantized_vec = (Vector *) palloc0(offsetof(Vector, x) + payload_size);
-
-		/* 执行量化序列化，严格按照数据流写入 */
-		QuantizeAndSerialize(vec, quantized_vec);
-		*out = PointerGetDatum(quantized_vec);
-
-	} else if (fmt == HNSW_FMT_SQ8) {
-		/* 已经是SQ8格式，直接返回（理论上不应该在heap value中出现） */
-		elog(DEBUG1, "Heap value is already SQ8 quantized, using directly");
-		*out = value;
-
-	} else {
-		/* 未知格式(bit, sparsevec等)：不量化，直接使用原值 */
-		*out = value;
-	}
-
+	*out = support->sq8Type == HNSW_SQ8_NONE ? value : HnswSQ8Encode(value, support->sq8Type);
 	return true;
 }
 
@@ -520,7 +447,6 @@ void
 HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element)
 {
 	Pointer		valuePtr = HnswPtrAccess(base, element->value);
-	Vector	   *vec = (Vector *) valuePtr;
 
 	etup->type = HNSW_ELEMENT_TUPLE_TYPE;
 	etup->level = element->level;
@@ -534,9 +460,7 @@ HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element)
 			ItemPointerSetInvalid(&etup->heaptids[i]);
 	}
 
-	/* === 比赛专用 Hack：量化存储 === */
-	/* 数据已经在 HnswFormIndexValue 中量化过了，直接复制 */
-	memcpy(&etup->data, vec, VARSIZE_ANY(vec));
+	memcpy(&etup->data, valuePtr, VARSIZE_ANY(valuePtr));
 }
 
 /*
@@ -610,46 +534,14 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 
 /*
  * Calculate the distance between values
- *
- * 【性能优化】
- * 1. 使用 DatumGetPointer 替代 PG_DETOAST_DATUM_PACKED
- *    - 表设置了 STORAGE PLAIN，索引数据不会被 TOAST 压缩
- *    - 128维 halfvec 约 260 字节，远小于 TOAST 阈值（~2KB），查询向量也不会被压缩
- *    - 消除每次距离计算的 varatt 头部检查开销
- * 2. 使用 likely() 优化分支预测
- * 3. 零分配的距离计算
  */
 static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
-	/*
-	 * 【优化】直接指针转换，跳过 detoast 检查
-	 * 前提：STORAGE PLAIN + 数据大小 < TOAST 阈值
-	 */
-	Vector *va = (Vector *) DatumGetPointer(a);
-	Vector *vb = (Vector *) DatumGetPointer(b);
+	if (support->sq8Type != HNSW_SQ8_NONE)
+		return HnswSQ8Distance(a, b);
 
-	bool a_sq8 = (va->unused == SQ8_TAG);
-	bool b_sq8 = (vb->unused == SQ8_TAG);
-
-	/* 【优化】最常见情况优先：SQ8 vs SQ8（索引内部比较） */
-	if (likely(a_sq8 && b_sq8)) {
-		return (double)HnswSQ8Distance2_Vector(va, vb);
-	}
-
-	/* 【优化】次常见情况：原始 vs 原始（纯原始数据比较） */
-	if (likely(!a_sq8 && !b_sq8)) {
-		return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));
-	}
-
-	/* 【较少情况】混合类型：SQ8 vs halfvec（查询时发生） */
-	if (a_sq8) {
-		/* va 已经是 SQ8，vb 是 halfvec，直接使用已解引用的指针 */
-		return (double)HnswSQ8HalfvecDistance2(va, (HalfVector *)vb);
-	} else {
-		/* vb 是 SQ8，va 是 halfvec */
-		return (double)HnswSQ8HalfvecDistance2(vb, (HalfVector *)va);
-	}
+	return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));
 }
 
 /*
@@ -658,47 +550,38 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 static void
 HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance, HnswElement * element)
 {
-    Buffer      buf;
-    Page        page;
-    HnswElementTuple etup;
+	Buffer		buf;
+	Page		page;
+	HnswElementTuple etup;
 
-    /* Read vector */
-    buf = ReadBuffer(index, blkno);
-    LockBuffer(buf, BUFFER_LOCK_SHARE);
-    page = BufferGetPage(buf);
+	/* Read vector */
+	buf = ReadBuffer(index, blkno);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
 
-    etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, offno));
+	etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, offno));
 
-    Assert(HnswIsElementTuple(etup));
+	Assert(HnswIsElementTuple(etup));
 
-    /* Calculate distance */
-    if (distance != NULL)
-    {
-        if (DatumGetPointer(q->value) == NULL)
-            *distance = 0;
-        else
-        {
-            /* 从 HnswElementTuple 的 data 字段构造正确的 Datum */
-            /* 注意：etup->data 是一个 Vector 结构体，不是指针 */
-            Datum       index_datum = PointerGetDatum(&etup->data);
+	/* Calculate distance */
+	if (distance != NULL)
+	{
+		if (DatumGetPointer(q->value) == NULL)
+			*distance = 0;
+		else
+			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
+	}
 
-            /* 使用统一的距离计算函数，它会自动判断 SQ8 vs 原始数据 */
-            double      result = HnswGetDistance(q->value, index_datum, support);
+	/* Load element */
+	if (distance == NULL || maxDistance == NULL || *distance < *maxDistance)
+	{
+		if (*element == NULL)
+			*element = HnswInitElementFromBlock(blkno, offno);
 
-            *distance = result;
-        }
-    }
+		HnswLoadElementFromTuple(*element, etup, true, loadVec);
+	}
 
-    /* Load element */
-    if (distance == NULL || maxDistance == NULL || *distance < *maxDistance)
-    {
-        if (*element == NULL)
-            *element = HnswInitElementFromBlock(blkno, offno);
-
-        HnswLoadElementFromTuple(*element, etup, true, loadVec);
-    }
-
-    UnlockReleaseBuffer(buf);
+	UnlockReleaseBuffer(buf);
 }
 
 /*
@@ -1227,10 +1110,6 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	ListCell   *lc;
 	int			i;
 
-	/* 快速路径：候选数不超过lm，直接复制返回 */
-	if (clen <= lm)
-		return list_copy(c);
-
 	/* 【优化】使用栈分配小数组，避免palloc开销 */
 	/* 最大支持256个候选，超出则使用堆分配 */
 	HnswCandidate *w_stack[256];
@@ -1238,10 +1117,11 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	HnswCandidate *wd_stack[256];
 	HnswCandidate *added_stack[256];
 
-	HnswCandidate **w = (clen <= 256) ? w_stack : palloc(sizeof(HnswCandidate *) * clen);
-	HnswCandidate **r_arr = (lm <= 256) ? r_stack : palloc(sizeof(HnswCandidate *) * lm);
-	HnswCandidate **wd = (clen <= 256) ? wd_stack : palloc(sizeof(HnswCandidate *) * clen);
-	HnswCandidate **added_arr = (lm <= 256) ? added_stack : palloc(sizeof(HnswCandidate *) * lm);
+	HnswCandidate **w = w_stack;
+	HnswCandidate **r_arr = r_stack;
+	HnswCandidate **wd = wd_stack;
+	HnswCandidate **added_arr = added_stack;
+	List	   *result = NIL;
 
 	int			wlen = 0;
 	int			rlen = 0;
@@ -1250,6 +1130,20 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	int			addedlen = 0;
 	bool		mustCalculate = !(*closerSet);
 	bool		removedAny = false;
+
+	if (clen <= lm)
+		return list_copy(c);
+
+	if (clen > 256)
+	{
+		w = palloc(sizeof(HnswCandidate *) * clen);
+		wd = palloc(sizeof(HnswCandidate *) * clen);
+	}
+	if (lm > 256)
+	{
+		r_arr = palloc(sizeof(HnswCandidate *) * lm);
+		added_arr = palloc(sizeof(HnswCandidate *) * lm);
+	}
 
 	/* 复制候选到数组 */
 	foreach(lc, c)
@@ -1342,7 +1236,6 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	}
 
 	/* 【最后】将结果数组转换回List返回 */
-	List *result = NIL;
 	for (i = 0; i < rlen; i++)
 		result = lappend(result, r_arr[i]);
 

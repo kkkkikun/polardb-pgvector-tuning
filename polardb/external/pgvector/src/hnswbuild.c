@@ -94,6 +94,7 @@ CreateMetaPage(HnswBuildState * buildstate)
 	metap->magicNumber = HNSW_MAGIC_NUMBER;
 	metap->version = HNSW_VERSION;
 	metap->dimensions = buildstate->dimensions;
+	metap->sq8Type = buildstate->support.sq8Type;
 	metap->m = buildstate->m;
 	metap->efConstruction = buildstate->efConstruction;
 	metap->entryBlkno = InvalidBlockNumber;
@@ -696,6 +697,7 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 
 	/* Get support functions */
 	HnswInitSupport(&buildstate->support, index);
+	buildstate->support.sq8Type = HnswSQ8Choose(index, &buildstate->support, buildstate->dimensions);
 
 	InitGraph(&buildstate->graphData, NULL, (Size) maintenance_work_mem * 1024L);
 	buildstate->graph = &buildstate->graphData;

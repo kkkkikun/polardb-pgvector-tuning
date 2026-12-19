@@ -2,14 +2,12 @@
 
 #include <float.h>
 #include <math.h>
-#include <immintrin.h>		/* 必须引入这个头文件 */
 
 #include "access/amapi.h"
 #include "access/reloptions.h"
 #include "commands/progress.h"
 #include "commands/vacuum.h"
 #include "hnsw.h"
-#include "halfutils.h"
 #include "miscadmin.h"
 #include "utils/float.h"
 #include "utils/guc.h"
@@ -20,25 +18,18 @@
 #define MarkGUCPrefixReserved(x) EmitWarningsOnPlaceholders(x)
 #endif
 
-/* ================== 比赛专用 Hack 结构 ================== */
-
-/* 前向声明：量化结构定义在 hnswutils.c 中 */
-typedef struct HnswQuantizedTuple HnswQuantizedTuple;
-
-/* 计算存储所需大小的宏 */
-#define HNSW_QV_SIZE(dim) (offsetof(HnswQuantizedTuple, data) + (dim) * sizeof(uint8_t))
-
-/* 外部函数声明 */
-extern void QuantizeVector(Vector *vec, HnswQuantizedTuple *dest);
-extern float l2_sq8_avx512(const float *query, const HnswQuantizedTuple *node, int dim);
-
-/* ======================================================= */
-
 static const struct config_enum_entry hnsw_iterative_scan_options[] = {
 	{"off", HNSW_ITERATIVE_SCAN_OFF, false},
 	{"relaxed_order", HNSW_ITERATIVE_SCAN_RELAXED, false},
 	{"strict_order", HNSW_ITERATIVE_SCAN_STRICT, false},
 	{NULL, 0, false}
+};
+
+static relopt_enum_elt_def hnsw_sq8_options[] = {
+	{"auto", HNSW_SQ8_AUTO},
+	{"off", HNSW_SQ8_OFF},
+	{"on", HNSW_SQ8_ON},
+	{NULL, 0}
 };
 
 int			hnsw_ef_search;
@@ -98,6 +89,11 @@ HnswInit(void)
 					  HNSW_DEFAULT_M, HNSW_MIN_M, HNSW_MAX_M, AccessExclusiveLock);
 	add_int_reloption(hnsw_relopt_kind, "ef_construction", "Size of the dynamic candidate list for construction",
 					  HNSW_DEFAULT_EF_CONSTRUCTION, HNSW_MIN_EF_CONSTRUCTION, HNSW_MAX_EF_CONSTRUCTION, AccessExclusiveLock);
+
+	add_enum_reloption(hnsw_relopt_kind, "sq8", "Scalar quantization of L2 index values",
+					   hnsw_sq8_options, HNSW_SQ8_AUTO, "Valid values are auto, on, and off.",
+					   AccessExclusiveLock);
+	HnswSQ8Init();
 
 	DefineCustomIntVariable("hnsw.ef_search", "Sets the size of the dynamic candidate list for search",
 							"Valid range is 1..1000.", &hnsw_ef_search,
@@ -248,6 +244,7 @@ static bytea *
 hnswoptions(Datum reloptions, bool validate)
 {
 	static const relopt_parse_elt tab[] = {
+		{"sq8", RELOPT_TYPE_ENUM, offsetof(HnswOptions, sq8)},
 		{"m", RELOPT_TYPE_INT, offsetof(HnswOptions, m)},
 		{"ef_construction", RELOPT_TYPE_INT, offsetof(HnswOptions, efConstruction)},
 	};
